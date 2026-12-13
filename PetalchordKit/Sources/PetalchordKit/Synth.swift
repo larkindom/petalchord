@@ -1,31 +1,60 @@
 import AVFoundation
-import os
+import M2DXCore
+import Synchronization
 
-/// A small two-operator FM voice (an electric-piano-like tone), 16 voices.
+/// The built-in sound: M2DX-Core's DX7 engine (six operators, 32 algorithms, DX7 voices), then
+/// distortion and chorus on the render thread, then Apple's delay and reverb.
 final class Synth {
     private let engine = AVAudioEngine()
-    // shortcut: the render thread takes a lock shared with the UI thread; fine for these short sections,
-    // move to a lock-free event queue if dropouts ever show up.
-    private let voices: OSAllocatedUnfairLock<Voices>
+    private let dx7 = SynthEngine()
+    private let insert = Insert()
+    private let delay = AVAudioUnitDelay()
+    private let reverb = AVAudioUnitReverb()
+    private var source: AVAudioSourceNode!
+    private var space: Sound.Space?
 
     init() {
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, options: [.mixWithOthers])
+        try? session.setPreferredIOBufferDuration(0.005)   // ~5 ms, so a pad sounds the moment it's touched
+        try? session.setActive(true)
         #endif
-        let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-        let format = AVAudioFormat(standardFormatWithSampleRate: rate > 0 ? rate : 48_000, channels: 1)!
-        let voices = OSAllocatedUnfairLock(initialState: Voices(sampleRate: Float(format.sampleRate)))
-        self.voices = voices
-        let source = AVAudioSourceNode(format: format) { _, _, frames, buffers -> OSStatus in
-            guard let out = UnsafeMutableAudioBufferListPointer(buffers)[0].mData?.assumingMemoryBound(to: Float.self)
-            else { return noErr }
-            voices.withLockUnchecked { $0.render(into: out, frames: Int(frames)) }
+        let dx7 = self.dx7, insert = self.insert
+        // the engine and the insert effects are lock-free and allocation-free on the render thread
+        source = AVAudioSourceNode { _, _, frames, buffers -> OSStatus in
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            guard list.count >= 2,
+                  let left = list[0].mData?.assumingMemoryBound(to: Float.self),
+                  let right = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            left.update(repeating: 0, count: Int(frames))
+            right.update(repeating: 0, count: Int(frames))
+            dx7.render(into: left, bufferR: right, frameCount: Int(frames))
+            insert.process(left, right, Int(frames))
             return noErr
         }
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: format)
+        delay.feedback = 35
+        delay.bypass = true
+        reverb.bypass = true
+        for node in [source!, delay, reverb] { engine.attach(node) }
+        connect()
+        // a USB-C interface or headphones plugged in or out, or a new sample rate: the engine stops; wire it up again
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            self?.connect()
+            self?.start()
+        }
         start()
+    }
+
+    /// Wires the chain at the output's own sample rate.
+    private func connect() {
+        let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate > 0 ? rate : 48_000, channels: 2)!
+        dx7.setSampleRate(Float(format.sampleRate))
+        insert.sampleRate = Float(format.sampleRate)
+        engine.connect(source, to: delay, format: format)
+        engine.connect(delay, to: reverb, format: format)
+        engine.connect(reverb, to: engine.mainMixerNode, format: format)
     }
 
     /// Also restarts the engine after an interruption (a call, another app taking the audio).
@@ -34,74 +63,94 @@ final class Synth {
         do { try engine.start() } catch { print("Petalchord: audio engine did not start: \(error)") }
     }
 
+    /// The voice, with `envelope` (if any) replacing the envelopes of its carriers, the operators you hear.
+    func load(_ voice: DX7Preset, envelope: Envelope?) { Self.load(voice, envelope: envelope, into: dx7) }
+
+    static func load(_ voice: DX7Preset, envelope: Envelope?, into dx7: SynthEngine) {
+        dx7.loadDX7Preset(voice)
+        guard let envelope, let carriers = DX7Algorithms.definition(for: voice.algorithm + 1)?.carriers else { return }
+        dx7.beginBatch()
+        for op in carriers {
+            let index = 6 - op   // the engine counts operators from OP6
+            dx7.setOperatorDX7EGRates(index, r1: envelope.attack, r2: envelope.decay, r3: 99, r4: envelope.release)
+            dx7.setOperatorDX7EGLevels(index, l1: 99, l2: envelope.sustain, l3: envelope.sustain, l4: 0)
+        }
+        dx7.endBatch()
+    }
+
+    func setEffects(_ sound: Sound, tempo: Double) {
+        insert.drive.store(Float(sound.drive).bitPattern, ordering: .relaxed)
+        insert.chorus.store(Float(sound.chorus).bitPattern, ordering: .relaxed)
+        delay.delayTime = min(sound.delayTime.beats * 60 / tempo, 2)
+        delay.wetDryMix = Float(sound.delay * 50)
+        delay.bypass = sound.delay == 0
+        if space != sound.space {
+            space = sound.space
+            reverb.loadFactoryPreset([.room: .mediumRoom, .hall: .largeHall, .plate: .plate, .cathedral: .cathedral][sound.space]!)
+        }
+        reverb.wetDryMix = Float(sound.reverb * 70)
+        reverb.bypass = sound.reverb == 0
+    }
+
     func noteOn(_ note: Int, velocity: Int = 100) {
         start()
-        voices.withLockUnchecked { $0.noteOn(note, velocity: velocity) }
+        dx7.sendMIDI(M2DXCore.MIDIEvent(kind: .noteOn, data1: UInt8(note), data2: UInt32(velocity) << 9))   // 7-bit to 16-bit velocity
     }
 
-    func noteOff(_ note: Int) { voices.withLockUnchecked { $0.noteOff(note) } }
-    func allOff() { voices.withLockUnchecked { $0.allOff() } }
+    func noteOff(_ note: Int) { dx7.sendMIDI(M2DXCore.MIDIEvent(kind: .noteOff, data1: UInt8(note), data2: 0)) }
+    func allOff() { dx7.requestAllNotesOff() }
+
+    #if os(iOS)
+    /// Where the sound is going: the speaker, headphones, a USB-C interface…
+    static var outputName: String { AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portName).joined(separator: ", ") }
+    #endif
 }
 
-struct Voices {
-    struct Voice {
-        var note = -1, active = false, released = false, age = 0
-        var step: Float = 0, carrier: Float = 0, modulator: Float = 0
-        var gain: Float = 0, env: Float = 0, index: Float = 0
-    }
+/// Distortion then a stereo chorus, run inside the render callback. Settings arrive as atomics
+/// (Float bit patterns); `sampleRate` is only changed while the engine is stopped.
+final class Insert: @unchecked Sendable {
+    let drive = Atomic<UInt32>(0)
+    let chorus = Atomic<UInt32>(0)
+    var sampleRate: Float = 48_000
+    private static let size = 8192   // over 40 ms at 192 kHz, more than the chorus reaches back
+    private let lines = UnsafeMutablePointer<Float>.allocate(capacity: 2 * size)
+    private var write = 0
+    private var phase: Float = 0
 
-    private var voices = [Voice](repeating: Voice(), count: 16)
-    private let sampleRate: Float
-    private let attack: Float, decay: Float, release: Float, brightness: Float
+    init() { lines.initialize(repeating: 0, count: 2 * Self.size) }
+    deinit { lines.deallocate() }
 
-    init(sampleRate: Float) {
-        self.sampleRate = sampleRate
-        attack = 1 / (0.004 * sampleRate)
-        decay = exp(-1 / (1.2 * sampleRate))
-        release = exp(-1 / (0.15 * sampleRate))
-        brightness = exp(-1 / (0.4 * sampleRate))
-    }
-
-    mutating func noteOn(_ note: Int, velocity: Int) {
-        let i = voices.firstIndex { $0.active && $0.note == note }
-            ?? voices.firstIndex { !$0.active }
-            ?? voices.indices.max { (voices[$0].released ? 1 : 0, voices[$0].age) < (voices[$1].released ? 1 : 0, voices[$1].age) }!
-        let freq = 440 * pow(2, Float(note - 69) / 12)
-        voices[i] = Voice(note: note, active: true, step: 2 * .pi * freq / sampleRate,
-                          carrier: voices[i].carrier, gain: Float(velocity) / 127, env: voices[i].active ? voices[i].env : 0, index: 2.2)
-    }
-
-    mutating func noteOff(_ note: Int) {
-        for i in voices.indices where voices[i].active && voices[i].note == note { voices[i].released = true }
-    }
-
-    mutating func allOff() {
-        for i in voices.indices { voices[i].released = true }
-    }
-
-    mutating func render(into out: UnsafeMutablePointer<Float>, frames: Int) {
-        for f in 0..<frames { out[f] = 0 }
-        for i in voices.indices where voices[i].active {
-            var v = voices[i]
-            for f in 0..<frames {
-                if v.released {
-                    v.env *= release
-                } else if v.age < Int(1 / attack) {
-                    v.env = min(1, v.env + attack)
-                } else {
-                    v.env = 0.3 + (v.env - 0.3) * decay
-                }
-                v.index = 0.6 + (v.index - 0.6) * brightness
-                out[f] += sin(v.carrier + v.index * sin(v.modulator)) * v.env * v.gain
-                v.carrier += v.step
-                v.modulator += v.step
-                if v.carrier > 2 * .pi { v.carrier -= 2 * .pi }
-                if v.modulator > 2 * .pi { v.modulator -= 2 * .pi }
-                v.age += 1
+    func process(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ frames: Int) {
+        let drive = Float(bitPattern: self.drive.load(ordering: .relaxed))
+        if drive > 0 {
+            // tanh soft clipping; the trim keeps a chord roughly as loud as it was (measured on DX7 chords)
+            let gain = 1 + 24 * drive, trim = pow(gain, -0.7)
+            for i in 0..<frames {
+                left[i] = tanh(gain * left[i]) * trim
+                right[i] = tanh(gain * right[i]) * trim
             }
-            if v.released && v.env < 0.0005 { v.active = false }
-            voices[i] = v
         }
-        for f in 0..<frames { out[f] = tanh(out[f] * 0.2) }
+        let mix = Float(bitPattern: chorus.load(ordering: .relaxed))
+        guard mix > 0 else { return }
+        // two delay lines swept by one 0.8 Hz LFO, a quarter turn apart for width
+        let size = Self.size, step = 2 * Float.pi * 0.8 / sampleRate
+        let base = 0.012 * sampleRate, depth = 0.004 * sampleRate
+        for i in 0..<frames {
+            lines[write] = left[i]
+            lines[size + write] = right[i]
+            phase += step
+            if phase > 2 * .pi { phase -= 2 * .pi }
+            left[i] += (read(0, base + depth * sin(phase)) - left[i]) * mix * 0.5
+            right[i] += (read(size, base + depth * cos(phase)) - right[i]) * mix * 0.5
+            write = (write + 1) % size
+        }
+    }
+
+    /// The line's sample `delay` samples ago, between two samples by straight-line interpolation.
+    private func read(_ line: Int, _ delay: Float) -> Float {
+        let at = Float(write) - delay + Float(Self.size)
+        let i = Int(at), t = at - Float(i)
+        let a = lines[line + i % Self.size], b = lines[line + (i + 1) % Self.size]
+        return a + (b - a) * t
     }
 }

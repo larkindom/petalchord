@@ -8,7 +8,7 @@ public enum ScaleKind: String, Codable, CaseIterable, Identifiable {
     var steps: [Int] { self == .major ? [0, 2, 4, 5, 7, 9, 11] : [0, 2, 3, 5, 7, 8, 10] }
 }
 
-/// The chord-type buttons. None held: the key's own triad.
+/// A chord's quality. None: the key's own triad.
 public enum Quality: String, Codable, CaseIterable, Identifiable {
     case maj, min, dim, aug, sus2, sus4
     public var id: Self { self }
@@ -26,11 +26,22 @@ public enum Quality: String, Codable, CaseIterable, Identifiable {
     var suffix: String { ["", "m", "dim", "aug", "sus2", "sus4"][Self.allCases.firstIndex(of: self)!] }
 }
 
-/// The extension buttons; any number at once.
+/// Notes added on top; any number at once.
 public enum Extension: String, Codable, CaseIterable, Identifiable {
     case six, seven, maj7, nine
     public var id: Self { self }
     public var label: String { ["6", "7", "M7", "9"][Self.allCases.firstIndex(of: self)!] }
+}
+
+/// The eight chord types around the wheel, clockwise from the top, alike ones side by side: the sevenths across the
+/// top, Sus2 and Sus4 on the right, Aug and Dim below, Min on the left between Dim and m7.
+/// None: the middle, a major chord on every pad.
+public enum ChordType: String, CaseIterable, Identifiable {
+    case seven, maj7, sus2, sus4, aug, dim, min, min7
+    public var id: Self { self }
+    public var label: String { ["7", "M7", "Sus2", "Sus4", "Aug", "Dim", "Min", "m7"][Self.allCases.firstIndex(of: self)!] }
+    var quality: Quality { [.maj, .maj, .sus2, .sus4, .aug, .dim, .min, .min][Self.allCases.firstIndex(of: self)!] }
+    var extensions: Set<Extension> { [[.seven], [.maj7], [], [], [], [], [], [.seven]][Self.allCases.firstIndex(of: self)!] }
 }
 
 public struct ChordSpec: Codable, Hashable {
@@ -107,11 +118,13 @@ public struct ChordSpec: Codable, Hashable {
 }
 
 /// "I", "ii", "vii°": the degree's numeral, cased by the key's own triad.
-public func romanNumeral(degree: Int, key: Int, scale: ScaleKind) -> String {
+/// `quality`: of the chord the pad plays; nil: the key's own chord on that degree.
+public func romanNumeral(degree: Int, key: Int, scale: ScaleKind, quality: Quality? = nil) -> String {
     let n = ["I", "II", "III", "IV", "V", "VI", "VII"][degree]
-    switch ChordSpec(degree: degree).resolve(key: key, scale: scale).quality {
+    switch quality ?? ChordSpec(degree: degree).resolve(key: key, scale: scale).quality {
     case .min: return n.lowercased()
     case .dim: return n.lowercased() + "°"
+    case .aug: return n + "+"
     default: return n
     }
 }

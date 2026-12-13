@@ -1,0 +1,15 @@
+{
+  "originHash" : "90ae0488f22b7fa5af235f656b766b6f56b193bc0f3e3392ac3e87af99a76784",
+  "pins" : [
+    {
+      "identity" : "m2dx-core",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/hakaru/M2DX-Core.git",
+      "state" : {
+        "revision" : "919e862528c2aa582cb2469d6aa28cdee20c0cee",
+        "version" : "1.25.0"
+      }
+    }
+  ],
+  "version" : 3
+}

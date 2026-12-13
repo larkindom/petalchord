@@ -37,17 +37,17 @@ private final class Listener {
     model.soundOn = false
     let listener = Listener()
 
-    model.recording = true
+    model.mode = .arrange
     model.pressPad(4)
     model.releasePad(4)
-    model.typeDown(.quality(.sus4))   // a quick tap latches
-    model.typeUp(.quality(.sus4))
-    #expect(model.quality == .sus4)
+    model.typeDown(.sus4)   // a quick tap latches
+    model.typeUp(.sus4)
+    #expect(model.chordType == .sus4)
     model.pressPad(0)
     model.releasePad(0)
-    model.typeDown(.quality(.sus4))   // and a second tap clears it
-    model.typeUp(.quality(.sus4))
-    #expect(model.quality == nil)
+    model.typeDown(.sus4)   // and a second tap clears it
+    model.typeUp(.sus4)
+    #expect(model.chordType == nil)
 
     let steps = model.song.sections[0].steps
     #expect(steps.map { model.resolve($0.chord).name } == ["G", "Csus4"])
@@ -74,4 +74,24 @@ private final class Listener {
     // the song survives a restart
     let reopened = AppModel(folder: folder)
     #expect(reopened.song.sections[0].steps.count == 2)
+}
+
+@MainActor @Test func computerKeyboardPlays() {
+    let model = AppModel(folder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    model.soundOn = false
+    model.mode = .arrange
+    #expect(model.key("w", down: true))      // hold 7…
+    #expect(model.key("K", down: true))      // …and play V; Shift or Caps Lock doesn't matter
+    #expect(model.key("k", down: false))
+    #expect(model.key("w", down: false))
+    #expect(model.key("a", down: true))      // a quick tap of A keeps Min
+    #expect(model.key("a", down: false))
+    #expect(model.chordType == .min)
+    #expect(model.key("i", down: true))
+    #expect(model.key("i", down: false))
+    #expect(model.key("s", down: true))      // the middle
+    #expect(model.chordType == nil)
+    #expect(!model.key("m", down: true))     // not a key the instrument uses
+    let names = model.song.sections[model.sectionIndex].steps.map { model.resolve($0.chord).name }
+    #expect(names.suffix(2) == ["G7", "Cm"])
 }

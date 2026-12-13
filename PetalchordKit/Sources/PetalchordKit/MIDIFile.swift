@@ -1,13 +1,13 @@
 import Foundation
 
-/// A Standard MIDI File (format 0) of a song: every section in order, one chord per step, at the song's tempo.
+/// A Standard MIDI File (format 0) of a song: its sections in song order, one chord per step, at the song's tempo.
 public enum MIDIFile {
     static let ppq = 480
 
     public static func data(for song: Song, channel: UInt8 = 0) -> Data {
         var events: [(tick: Int, bytes: [UInt8])] = []
         var tick = 0
-        for step in song.sections.flatMap(\.steps) {
+        for step in song.steps {
             let end = tick + step.beats * ppq
             for n in step.chord.resolve(key: song.key, scale: song.scale).notes {
                 events.append((tick, [0x90 | channel, UInt8(n), 100]))

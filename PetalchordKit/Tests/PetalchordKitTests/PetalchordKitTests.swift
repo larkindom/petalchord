@@ -11,6 +11,7 @@ private func chord(_ degree: Int, _ quality: Quality? = nil, _ ext: Set<Extensio
     #expect((0..<7).map { chord($0).name } == ["C", "Dm", "Em", "F", "G", "Am", "Bdim"])
     #expect(chord(0).notes == [48, 52, 55])
     #expect((0..<7).map { romanNumeral(degree: $0, key: 0, scale: .major) } == ["I", "ii", "iii", "IV", "V", "vi", "vii°"])
+    #expect([Quality.maj, .min, .aug].map { romanNumeral(degree: 1, key: 0, scale: .major, quality: $0) } == ["II", "ii", "II+"])
 }
 
 @Test func inKeyTriadsOfAMinor() {
